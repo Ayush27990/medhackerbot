@@ -22,7 +22,6 @@ from telegram.ext import (
     ContextTypes,
     filters
 )
-from groq import Groq
 
 # ======================
 # LOGGING
@@ -37,22 +36,20 @@ logger = logging.getLogger(__name__)
 # CONFIG
 # ======================
 TELEGRAM_TOKEN     = os.getenv("TELEGRAM_TOKEN")
-GROQ_API_KEY       = os.getenv("GROQ_API_KEY")
+GEMINI_API_KEY       = os.getenv("GEMINI_API_KEY")
 OBG_CHANNEL_ID     = os.getenv("OBG_CHANNEL_ID")      # OBG questions go here
 SURGERY_CHANNEL_ID = os.getenv("SURGERY_CHANNEL_ID")  # Surgery questions go here
 ADMIN_ID           = 723919716
-INTERVAL           = 900          # 15 minutes
+INTERVAL           = 1800         # 30 minutes
 
 if not TELEGRAM_TOKEN:
     raise ValueError("TELEGRAM_TOKEN missing")
-if not GROQ_API_KEY:
-    raise ValueError("GROQ_API_KEY missing")
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY missing")
 if not OBG_CHANNEL_ID:
     raise ValueError("OBG_CHANNEL_ID missing")
 if not SURGERY_CHANNEL_ID:
     raise ValueError("SURGERY_CHANNEL_ID missing")
-
-groq_client = Groq(api_key=GROQ_API_KEY)
 
 # ======================
 # PERSISTENCE HELPERS
@@ -287,31 +284,123 @@ def clean_options(options: list) -> list:
         cleaned.append(opt)
     return cleaned
 
+_BAD_OPTION = re.compile(
+    r"\b(all|none|both|neither)\b.{0,12}\b(above|these|of the)\b|\bboth\b|\bneither\b"
+    r"|\boption\s+[a-e]\b|^\s*[a-e]\s*(and|&|,)\s*[a-e]\s*$", re.IGNORECASE)
+
+def has_bad_option(options: list) -> bool:
+    """True for 'All of the above' / 'None of the above' / 'Both A and B' style options."""
+    return any(_BAD_OPTION.search(str(o)) for o in options)
+
+def shuffle_mcq(mcq: dict) -> dict:
+    """Move the correct answer to a random position (the AI almost always picks A)
+    and recalculate answer_index. Questions whose options refer to each other keep their order."""
+    opts = list(mcq.get("options") or [])
+    try:
+        idx = int(mcq.get("answer_index", 0))
+    except (TypeError, ValueError):
+        return mcq
+    if len(opts) != 4 or not 0 <= idx <= 3 or has_bad_option(opts):
+        return mcq
+    order = list(range(4))
+    random.shuffle(order)
+    mcq["options"] = [opts[i] for i in order]
+    mcq["answer_index"] = order.index(idx)
+    return mcq
+
 # ======================
-# GROQ WRAPPER  (non-blocking retry)
+# GEMINI WRAPPER  (non-blocking retry)
 # ======================
+GEMINI_MODEL    = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+GEMINI_THINKING = os.getenv("GEMINI_THINKING", "low").strip().lower()
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+
+class _Msg:
+    def __init__(self, content):
+        self.content = content
+
+
+class _Choice:
+    def __init__(self, content):
+        self.message = _Msg(content)
+
+
+class _Resp:
+    """Looks like the old response object, so the code that reads
+    response.choices[0].message.content keeps working."""
+    def __init__(self, content):
+        self.choices = [_Choice(content)]
+
+
+def _to_gemini_parts(content) -> list:
+    """Message content (plain text, or text + image_url parts) -> Gemini parts."""
+    if isinstance(content, str):
+        return [{"text": content}]
+    parts = []
+    for item in content:
+        if item.get("type") == "text":
+            parts.append({"text": item.get("text", "")})
+        elif item.get("type") == "image_url":
+            header, b64 = item["image_url"]["url"].split(",", 1)
+            mime = header.split(":", 1)[1].split(";", 1)[0]
+            parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+    return parts
+
+
 async def safe_groq_call(**kwargs):
+    """Name kept so the rest of the bot stays unchanged - it now calls Gemini.
+    Returns an object with .choices[0].message.content, or None if it fails."""
+    contents = [
+        {"role": "model" if m.get("role") == "assistant" else "user",
+         "parts": _to_gemini_parts(m["content"])}
+        for m in kwargs.get("messages", [])
+    ]
+    gen = {
+        "temperature": kwargs.get("temperature", 0.3),
+        # thinking tokens also count against this limit, so keep it generous
+        "maxOutputTokens": max(int(kwargs.get("max_tokens", 1024)), 2048),
+    }
+    if GEMINI_THINKING in ("low", "medium", "high") and GEMINI_MODEL.startswith(("gemini-4", "gemini-3.8")):
+        gen["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING}
+    body = {"contents": contents, "generationConfig": gen}
+    headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
+    url = GEMINI_URL.format(model=GEMINI_MODEL)
+
     for attempt in range(4):
         try:
-            loop = asyncio.get_event_loop()
-            response = await loop.run_in_executor(
-                None,
-                lambda: groq_client.chat.completions.create(**kwargs)
-            )
-            return response
-        except Exception as e:
-            err = str(e).lower()
-            if "rate_limit" in err or "429" in err:
+            async with httpx.AsyncClient(timeout=90) as client:
+                r = await client.post(url, headers=headers, json=body)
+            if r.status_code == 429:
                 wait = 30 * (attempt + 1)
                 logger.warning(f"Rate limit (attempt {attempt+1}), waiting {wait}s…")
                 await asyncio.sleep(wait)
-            elif any(x in err for x in ("timeout", "connection", "503", "502", "overload")):
+                continue
+            if r.status_code in (500, 502, 503, 504):
                 wait = 15 * (attempt + 1)
-                logger.warning(f"Transient error (attempt {attempt+1}): {e} — retrying in {wait}s…")
+                logger.warning(f"Gemini busy ({r.status_code}, attempt {attempt+1}) — retrying in {wait}s…")
                 await asyncio.sleep(wait)
-            else:
-                logger.error(f"Groq fatal error: {e}")
+                continue
+            if r.status_code == 400 and "thinking" in r.text.lower() and "thinkingConfig" in gen:
+                gen.pop("thinkingConfig")      # this model has no thinking setting: retry without it
+                continue
+            if r.status_code != 200:
+                logger.error(f"Gemini fatal error {r.status_code}: {r.text[:200]}")
                 return None
+            cand = (r.json().get("candidates") or [{}])[0]
+            parts = (cand.get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            if not text.strip():
+                logger.error(f"Gemini returned no text (finish reason: {cand.get('finishReason')})")
+                return None
+            return _Resp(text)
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            wait = 15 * (attempt + 1)
+            logger.warning(f"Transient error (attempt {attempt+1}): {e} — retrying in {wait}s…")
+            await asyncio.sleep(wait)
+        except Exception as e:
+            logger.error(f"Gemini fatal error: {e}")
+            return None
     logger.error("safe_groq_call: all attempts exhausted")
     return None
 
@@ -457,7 +546,9 @@ async def generate_mcq(content: str, book_context: str = None, retry: int = 0,
         '{"question": "A patient presents with...", '
         '"options": ["Option text only", "Option text only", "Option text only", "Option text only"], '
         '"answer_index": 0, '
-        '"explanation": "Correct: A because... B is wrong because..."}\n\n'
+        '"explanation": "The correct answer is <the answer written out in words> because... Each other option is wrong because..."}\n\n'
+        "CRITICAL: In the explanation NEVER refer to options by letter (A, B, C, D) - name them in words. "
+        "Never use options like All of the above, None of the above or Both A and B. "
         "CRITICAL: options array must contain plain text strings ONLY. "
         "Do NOT include A) B) C) D) or A. B. C. D. prefixes inside the options array."
     )
@@ -490,6 +581,15 @@ async def generate_mcq(content: str, book_context: str = None, retry: int = 0,
 
         mcq["options"] = clean_options(mcq["options"])
         mcq["answer_index"] = int(mcq["answer_index"])
+
+        if has_bad_option(mcq["options"]):
+            logger.warning("Question has an 'All of the above' style option, retrying...")
+            if retry < 2:
+                await asyncio.sleep(3)
+                return await generate_mcq(content, book_context, retry=retry + 1,
+                                          auto_select_topic=auto_select_topic)
+            return None
+        shuffle_mcq(mcq)
 
         if is_question_used(mcq["question"]):
             logger.warning("Duplicate question, retrying…")
@@ -524,7 +624,8 @@ async def rephrase_forwarded_mcq(text: str):
         '{"question": "rephrased question...", '
         '"options": ["option1", "option2", "option3", "option4"], '
         '"answer_index": 0, '
-        '"explanation": "Correct: A because... B is wrong because..."}\n\n'
+        '"explanation": "The correct answer is <the answer written out in words> because... Each other option is wrong because..."}\n\n'
+        "CRITICAL: In the explanation NEVER refer to options by letter (A, B, C, D) - name them in words. "
         "CRITICAL: options must be plain text only, no A) or A. prefix inside the options array."
     )
     try:
@@ -540,6 +641,7 @@ async def rephrase_forwarded_mcq(text: str):
         if mcq:
             mcq["options"] = clean_options(mcq.get("options", []))
             mcq["answer_index"] = int(mcq.get("answer_index", 0))
+            shuffle_mcq(mcq)
         return mcq
     except Exception as e:
         logger.error(f"Rephrase error: {e}")
@@ -806,7 +908,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
                 text=(
-                    "❌ Regeneration failed after 3 attempts (Groq API issue).\n"
+                    "❌ Regeneration failed after 3 attempts (AI API issue).\n"
                     f"Topic: {source}\n\n"
                     "Wait 1–2 min then try /postnow, /obg, or /surgery."
                 )
